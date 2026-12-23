@@ -1,0 +1,68 @@
+const START: u64 = 1704067200000
+
+type Service {
+    now: u64,
+    calls: u64
+}
+
+fn now(mut s: Service) -> u64 {
+    s.now
+}
+
+fn number(mut text: String, n: u64) {
+    std.string.push_uint(mut text, n, 10, 1, '0')
+}
+
+fn send(
+    mut s: Service,
+    take r: aws_credentials.Request,
+    until: Until,
+) -> Result[aws_credentials.Response, aws_credentials.Error] waits {
+    assert(
+        r.origin == "http://169.254.170.2"
+            && r.http.method == "GET"
+            && r.http.target == "/v2/credentials/example",
+    )
+    s.calls += 1
+    let mut body = string.from("{\"AccessKeyId\":\"ASIA")
+    number(mut body, s.calls)
+    string.push(mut body, "\",\"SecretAccessKey\":\"key")
+    number(mut body, s.calls)
+    string.push(mut body, "\",\"Token\":\"token")
+    number(mut body, s.calls)
+    string.push(mut body, "\",\"Expiration\":\"2024-01-01T00:0")
+    number(mut body, s.calls + 1)
+    string.push(mut body, ":00Z\"}")
+    Ok(aws_credentials.Response(status: 200, body: string.into_bytes(take body)))
+}
+
+pub fn main(out: Stdout) -> Result[(), Exit] waits {
+    let mut s = Service(now: START, calls: 0)
+    let io = aws_credentials.Transport(now_ms: now, send: send)
+    let mut p: aws_credentials.Provider[
+        Service,
+    ] = aws_credentials.open(TaskRole("/v2/credentials/example"), 60000)
+    let mut result_text = string.with_capacity(32768)
+    for i in 0u64 .. 256 {
+        s.now = START + (i / 64) * 60000
+        let snap = result.unwrap(aws_credentials.refresh(mut p, mut s, io, Never))
+        assert(aws_credentials.generation(snap) == i / 64 + 1)
+        let c = result.unwrap(aws_credentials.credentials(snap, s.now))
+        let child = result.unwrap(secret.derive_hmac_sha256(c.secret, b"AWS4", b"20240101", "mac"))
+        let tag = result.unwrap(secret.hmac_sha256(child, b"probe"))
+        number(mut result_text, aws_credentials.generation(snap))
+        string.push_char(mut result_text, ',')
+        string.push(mut result_text, c.access_key_id)
+        string.push_char(mut result_text, ',')
+        string.push(mut result_text, c.session_token)
+        string.push_char(mut result_text, ',')
+        number(mut result_text, c.expires_ns)
+        string.push_char(mut result_text, ',')
+        string.push(mut result_text, std.digest.to_hex(tag))
+        string.push_char(mut result_text, '\n')
+    }
+    assert(s.calls == 4)
+    stdout.write(out, std.digest.sha256_hex(string.as_bytes(result_text))) ?=> |_| Exit(status: 2u8)
+    stdout.write(out, "\n") ?=> |_| Exit(status: 2u8)
+    Ok(())
+}

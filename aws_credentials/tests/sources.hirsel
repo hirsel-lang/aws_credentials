@@ -1,0 +1,367 @@
+const START: u64 = 1704067200000
+
+const END: u64 = 1704070800000
+
+const JSON: String =
+    "{\"Code\":\"Success\",\"AccessKeyId\":\"ASIAEXAMPLE\",\"SecretAccessKey\":\"issuedKey\",\"Token\":\"issuedToken\",\"Expiration\":\"2024-01-01T01:00:00Z\",\"Extra\":[false]}"
+
+const PATH: String = "/v2/credentials/example"
+
+const STS: String = "sts.us-east-1.amazonaws.com"
+
+const AUTH: String =
+    "AWS4-HMAC-SHA256 Credential=PARENT/20240101/us-east-1/sts/aws4_request, SignedHeaders=content-type;host;x-amz-date;x-amz-security-token, Signature=21d5e0801d51b45590370038b1f396eccd863eccdf7b0e13171da511995d8b36"
+
+type Script {
+    now: u64,
+    calls: u64,
+    reads: u64,
+    replies: List[String],
+    sent: List[aws_credentials.Request],
+    status: u16
+}
+
+fn script(take replies: List[String]) -> Script {
+    Script(now: START, calls: 0, reads: 0, replies: take replies, sent: [], status: 200)
+}
+
+fn now(mut s: Script) -> u64 {
+    s.now
+}
+
+fn send(
+    mut s: Script,
+    take r: aws_credentials.Request,
+    until: Until,
+) -> Result[aws_credentials.Response, aws_credentials.Error] waits {
+    let Never = until else {
+        return Error(Cancelled)
+    }
+    let body = clone(string.as_bytes(s.replies[s.calls]))
+    list.push(mut s.sent, take r)
+    s.calls += 1
+    Ok(aws_credentials.Response(status: s.status, body: take body))
+}
+
+fn io() -> aws_credentials.Transport[Script] {
+    aws_credentials.Transport(now_ms: now, send: send)
+}
+
+fn parent(
+    mut s: Script,
+    until: Until,
+) -> Result[std.cred.Credentials, aws_credentials.Error] waits {
+    s.reads += 1
+    let secret_key = result.unwrap(secret.seal(string.into_bytes("parentKey"), "kdf"))
+    Ok(std.cred.from_secret("PARENT", take secret_key, "parentToken"))
+}
+
+fn identity(mut s: Script, until: Until) -> Result[Secret[Bytes], aws_credentials.Error] waits {
+    s.reads += 1
+    Ok(result
+        .unwrap(secret.seal(
+        string.into_bytes("fake/a+b"),
+        "tls_send(sts.us-east-1.amazonaws.com)",
+    )))
+}
+
+fn role() -> aws_credentials.Role {
+    aws_credentials.Role(
+        region: "us-east-1",
+        arn: "arn:aws:iam::123456789012:role/example",
+        session: "probe+1",
+    )
+}
+
+fn reply(web: bool) -> String {
+    let name = if web {
+        "AssumeRoleWithWebIdentity"
+    } else {
+        "AssumeRole"
+    }
+    let mut s = string.from("<")
+    string.push(mut s, name)
+    string.push(mut s, "Response xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><")
+    string.push(mut s, name)
+    string.push(
+        mut s,
+        "Result><Credentials><AccessKeyId>ASIAEXAMPLE</AccessKeyId><SessionToken>issuedToken</SessionToken><SecretAccessKey>issuedKey</SecretAccessKey><Expiration>2024-01-01T01:00:00Z</Expiration></Credentials></",
+    )
+    string.push(mut s, name)
+    string.push(mut s, "Result></")
+    string.push(mut s, name)
+    string.push(mut s, "Response>")
+    take s
+}
+
+fn field(r: aws_credentials.Request, name: String, expected: String) -> bool {
+    for h in r.http.headers {
+        if h.name == name {
+            let Public(value) = h.value else {
+                return false
+            }
+            return value == string.as_bytes(expected)
+        }
+    }
+    false
+}
+
+fn derive(
+    key: Secret[Bytes],
+    prefix: Bytes,
+    data: Bytes,
+    uses: String,
+) -> Result[Secret[Bytes], SecretError] {
+    secret.derive_hmac_sha256(key, prefix, data, uses)
+}
+
+fn consume(s: aws_credentials.Snapshot) {
+    assert(aws_credentials.generation(s) == 1)
+    assert(aws_credentials.expires_ms(s) == END)
+    let c = result.unwrap(aws_credentials.credentials(s, START))
+    assert(c.access_key_id == "ASIAEXAMPLE" && c.session_token == "issuedToken")
+    assert(c.expires_ns == END * 1000000)
+    let key = result
+        .unwrap(aws_sigv4.scope_signing_key(c.secret, "20240101", "us-east-1", "sts", derive))
+    let tag = result.unwrap(secret.hmac_sha256(key, b"probe"))
+    assert(
+        std.digest.to_hex(tag)
+            == "592daabff6aca6a7b33b2b1c99b167c04d1fe7392dbb815ac57933738acda9ef",
+    )
+}
+
+@test
+fn task_role() -> Result[(), ()] waits {
+    let mut s = script([clone(JSON)])
+    let mut p: aws_credentials.Provider[Script] = aws_credentials.open(TaskRole(clone(PATH)), 60000)
+    consume(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)))
+    consume(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)))
+    assert(s.calls == 1 && s.reads == 0)
+    let r = s.sent[0]
+    assert(r.origin == "http://169.254.170.2" && r.http.method == "GET" && r.http.target == PATH)
+    assert(list.len(r.http.headers) == 0)
+    Ok(())
+}
+
+@test
+fn imds_v2() -> Result[(), ()] waits {
+    let mut s = script(["testToken", "role-1\n", clone(JSON)])
+    let mut p: aws_credentials.Provider[Script] = aws_credentials.open(ImdsV2, 60000)
+    consume(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)))
+    assert(s.calls == 3 && s.reads == 0)
+    for r in s.sent {
+        assert(r.origin == "http://169.254.169.254")
+    }
+    let put = s.sent[0]
+    assert(put.http.method == "PUT" && put.http.target == "/latest/api/token")
+    assert(field(put, "X-aws-ec2-metadata-token-ttl-seconds", "21600"))
+    for i in 1u64 .. 3 {
+        assert(
+            s.sent[i].http.method == "GET"
+                && field(s.sent[i], "X-aws-ec2-metadata-token", "testToken"),
+        )
+    }
+    assert(s.sent[1].http.target == "/latest/meta-data/iam/security-credentials/")
+    assert(s.sent[2].http.target == "/latest/meta-data/iam/security-credentials/role-1")
+    Ok(())
+}
+
+@test
+fn web_identity() -> Result[(), ()] waits {
+    let mut s = script([reply(true)])
+    let mut p: aws_credentials.Provider[
+        Script,
+    ] = aws_credentials.open(WebIdentity(role(), identity), 60000)
+    consume(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)))
+    assert(s.calls == 1 && s.reads == 1)
+    let r = s.sent[0]
+    assert(
+        r.origin == "https://sts.us-east-1.amazonaws.com"
+            && r.http.method == "POST"
+            && r.http.target == "/",
+    )
+    assert(
+        field(r, "content-type", "application/x-www-form-urlencoded")
+            && list.len(r.http.headers) == 1,
+    )
+    let Segments(parts) = r.http.body else {
+        return Error(())
+    }
+    let Plain(prefix) = parts[0] else {
+        return Error(())
+    }
+    assert(
+        prefix
+            == b"Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fexample&RoleSessionName=probe%2B1&WebIdentityToken=",
+    )
+    let Sealed(_, Form) = parts[1] else {
+        return Error(())
+    }
+    assert(list.len(parts) == 2)
+    Ok(())
+}
+
+@test
+fn assume_role() -> Result[(), ()] waits {
+    let mut s = script([reply(false)])
+    let mut p: aws_credentials.Provider[
+        Script,
+    ] = aws_credentials.open(AssumeRole(role(), parent), 60000)
+    consume(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)))
+    assert(s.calls == 1 && s.reads == 1)
+    let r = s.sent[0]
+    assert(
+        r.origin == "https://sts.us-east-1.amazonaws.com"
+            && r.http.method == "POST"
+            && r.http.target == "/",
+    )
+    let mut head: Bytes = list.with_capacity(8192)
+    let _ = result.unwrap(std.http_client.encode_request(mut head, STS, r.http))
+    assert(field(r, "x-amz-security-token", "parentToken"))
+    assert(field(r, "x-amz-date", "20240101T000000Z"))
+    assert(field(r, "authorization", AUTH))
+    let Segments(parts) = r.http.body else {
+        return Error(())
+    }
+    let Plain(body) = parts[0] else {
+        return Error(())
+    }
+    assert(
+        list.len(parts) == 1
+            && body
+                == b"Action=AssumeRole&Version=2011-06-15&RoleArn=arn%3Aaws%3Aiam%3A%3A123456789012%3Arole%2Fexample&RoleSessionName=probe%2B1",
+    )
+    Ok(())
+}
+
+fn refuses(
+    take source: aws_credentials.Source[Script],
+    mut s: Script,
+    expected: aws_credentials.Error,
+) -> bool waits {
+    let mut p = aws_credentials.open(take source, 60000)
+    let Error(e) = aws_credentials.refresh(mut p, mut s, io(), Never) else {
+        return false
+    }
+    e == expected
+}
+
+@test
+fn fixed_destinations() -> Result[(), ()] waits {
+    let mut s = script([])
+    for path in [
+        "//service",
+        "/v2/credentials/../elsewhere",
+        "/v2/credentials/x?y",
+        "/v2/credentials/%2f",
+        "http://example.test/",
+    ] {
+        assert(refuses(TaskRole(clone(path)), mut s, InvalidSource))
+    }
+    let mut wrong = role()
+    wrong.region = "us-east-1.example.test"
+    assert(refuses(WebIdentity(take wrong, identity), mut s, InvalidSource))
+    assert(s.calls == 0 && s.reads == 0)
+    Ok(())
+}
+
+@test
+fn no_tokenless_fallback() -> Result[(), ()] waits {
+    let mut s = script(["redirect"])
+    s.status = 302
+    assert(refuses(ImdsV2, mut s, Status(302)) && s.calls == 1)
+    let mut bad = script(["token\r\nheader: x"])
+    assert(refuses(ImdsV2, mut bad, Malformed) && bad.calls == 1)
+    let mut roles = script(["token", "a\nb"])
+    assert(refuses(ImdsV2, mut roles, Malformed) && roles.calls == 2)
+    Ok(())
+}
+
+@test
+fn metadata_shapes() -> Result[(), ()] waits {
+    let mut duplicate = string.from("{\"AccessKeyId\":\"other\",")
+    string.push(mut duplicate, string.slice(JSON, 1, string.byte_len(JSON)))
+    let mut wrong = string.from("{\"Code\":\"Failure\",")
+    let Some((_, rest)) = string.split_once(JSON, ",") else {
+        return Error(())
+    }
+    string.push(mut wrong, rest)
+    let mut s = script([
+        take duplicate,
+        take wrong,
+        clone(string.slice(JSON, 0, string.byte_len(JSON) - 1)),
+        "{}",
+    ])
+    for _ in 0u64 .. 4 {
+        assert(refuses(TaskRole(clone(PATH)), mut s, Malformed))
+    }
+    let mut no_code = string.from("{")
+    string.push(mut no_code, rest)
+    let mut instance = script(["token", "role", clone(no_code)])
+    assert(refuses(ImdsV2, mut instance, Malformed))
+    let mut task = script([take no_code])
+    let mut p: aws_credentials.Provider[Script] = aws_credentials.open(TaskRole(clone(PATH)), 60000)
+    consume(result.unwrap(aws_credentials.refresh(mut p, mut task, io(), Never)))
+    Ok(())
+}
+
+@test
+fn sts_envelope() -> Result[(), ()] waits {
+    let xml = reply(false)
+    let Some((prefix, suffix)) = string.split_once(xml, "<Credentials>") else {
+        return Error(())
+    }
+    let mut duplicate = clone(prefix)
+    string.push(mut duplicate, "<Credentials><SessionToken>other</SessionToken>")
+    string.push(mut duplicate, suffix)
+    let mut s = script([
+        reply(true),
+        take duplicate,
+        clone(string.slice(xml, 0, string.byte_len(xml) - 1)),
+    ])
+    for _ in 0u64 .. 3 {
+        assert(refuses(AssumeRole(role(), parent), mut s, Malformed))
+    }
+    Ok(())
+}
+
+@test
+fn response_limit() -> Result[(), ()] waits {
+    let mut body = clone(JSON)
+    string.push_fill(mut body, ' ', aws_credentials.MAX_RESPONSE - string.byte_len(JSON))
+    let mut larger = clone(body)
+    string.push(mut larger, " ")
+    let mut s = script([take body, take larger])
+    let mut p: aws_credentials.Provider[Script] = aws_credentials.open(TaskRole(clone(PATH)), 60000)
+    consume(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)))
+    assert(refuses(TaskRole(clone(PATH)), mut s, TooLarge))
+    Ok(())
+}
+
+fn expired_parent(
+    mut s: Script,
+    until: Until,
+) -> Result[std.cred.Credentials, aws_credentials.Error] waits {
+    let mut c = parent(mut s, until)?
+    c.expires_ns = START * 1000000
+    Ok(take c)
+}
+
+@test
+fn expiry_boundaries() -> Result[(), ()] waits {
+    let mut s = script([clone(JSON)])
+    assert(refuses(AssumeRole(role(), expired_parent), mut s, Expired))
+    assert(s.reads == 1 && s.calls == 0)
+    let mut p: aws_credentials.Provider[Script] = aws_credentials.open(TaskRole(clone(PATH)), 60000)
+    let snap = result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never))
+    let Ok(_) = aws_credentials.credentials(snap, END - 1) else {
+        return Error(())
+    }
+    let Error(Expired) = aws_credentials.credentials(snap, END) else {
+        return Error(())
+    }
+    let mut late = script([clone(JSON)])
+    late.now = END
+    assert(refuses(TaskRole(clone(PATH)), mut late, Expired))
+    Ok(())
+}

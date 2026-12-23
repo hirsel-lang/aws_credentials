@@ -1,0 +1,52 @@
+pkg_v1.Package(
+    name: "hirsel.ai/aws_credentials",
+    version: "1.0.0",
+    min_hirsel: "0.5.2",
+    description: Some("Explicit AWS role sources with expiring, generation-scoped credentials."),
+    topics: Some(["aws", "credentials", "sts"]),
+    charge: ChargeV1,
+    sources: [
+        ("provider.hirsel", "aws_credentials"),
+        ("requests.hirsel", "aws_credentials"),
+        ("responses.hirsel", "aws_credentials"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        (
+            "aws_sigv4",
+            Published(
+                package: "hirsel.ai/aws_sigv4",
+                major: 1,
+                root: "sha256:43e6fa3e9c08af5ee7ff1b9add6061c65ed2e3d33a7b182be079b4c65fd5c2f4",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/aws_sigv4",
+                    rev: "427c7582460506d63bef034f1f01390d16ca527b",
+                    reference: None,
+                    dir: None,
+                ),
+                authority: [],
+            ),
+        ),
+        (
+            "xml",
+            Published(
+                package: "hirsel.ai/xml",
+                major: 1,
+                root: "sha256:fa46d27fe6033628629fd1c3bba780ce4670d50f07ca8c4aa3b95b4058622857",
+                locator: Git(
+                    url: "https://github.com/hirsel-lang/formats",
+                    rev: "3b35fe6c49f2151a5142b524b0ea2271b81f6725",
+                    reference: None,
+                    dir: Some("packages/xml"),
+                ),
+                authority: [],
+            ),
+        ),
+    ],
+    tests: Some(Tests(
+        sources: [("tests/sources.hirsel", "laws")],
+        root_limit: Some(67108864),
+        grants: [],
+        runs: [],
+    )),
+)

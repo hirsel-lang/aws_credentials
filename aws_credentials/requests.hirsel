@@ -1,0 +1,267 @@
+const IMDS: String = "http://169.254.169.254"
+
+const ROLES: String = "/latest/meta-data/iam/security-credentials/"
+
+const FORM: String = "application/x-www-form-urlencoded"
+
+fn header(name: String, value: String) -> std.http_client.Header {
+    std.http_client.Header(name: clone(name), value: Public(clone(string.as_bytes(value))))
+}
+
+fn request(
+    origin: String,
+    method: String,
+    path: String,
+    take headers: List[std.http_client.Header],
+    take body: std.http_client.RequestBody,
+) -> Request {
+    Request(
+        origin: clone(origin),
+        http: std.http_client.Request(
+            method: clone(method),
+            target: clone(path),
+            headers: take headers,
+            body: take body,
+        ),
+    )
+}
+
+fn exchange[T](
+    mut state: T,
+    io: Transport[T],
+    take req: Request,
+    until: Until,
+) -> Result[Bytes, Error] waits {
+    let Response(status, body: take body) = io.send(mut state, take req, until)?
+    if status != 200 {
+        return Error(Status(status))
+    }
+    if list.len(body) > MAX_RESPONSE {
+        return Error(TooLarge)
+    }
+    Ok(take body)
+}
+
+fn allowed(s: String, extra: Bytes, max: u64) -> bool {
+    if s == "" || string.byte_len(s) > max {
+        return false
+    }
+    for c in string.as_bytes(s) {
+        if !int.is_ascii_alpha(c) && !int.is_ascii_digit(c) && !std.list.contains(extra, c) {
+            return false
+        }
+    }
+    true
+}
+
+fn instance[T](
+    mut state: T,
+    io: Transport[T],
+    until: Until,
+) -> Result[std.cred.Credentials, Error] waits {
+    let put = request(
+        IMDS,
+        "PUT",
+        "/latest/api/token",
+        [header("X-aws-ec2-metadata-token-ttl-seconds", "21600")],
+        Fixed(0),
+    )
+    let Ok(take token) = string.from_utf8(exchange(mut state, io, take put, until)?) else {
+        return Error(Malformed)
+    }
+    if !visible(token, 4096) {
+        return Error(Malformed)
+    }
+    let listing = request(IMDS, "GET", ROLES, [header("X-aws-ec2-metadata-token", token)], Fixed(0))
+    let Ok(take names) = string.from_utf8(exchange(mut state, io, take listing, until)?) else {
+        return Error(Malformed)
+    }
+    let role = std.string.trim(names)
+    if !allowed(role, b"_+=,.@-", 64) || role == "." || role == ".." {
+        return Error(Malformed)
+    }
+    let mut path = string.from(ROLES)
+    string.push(mut path, role)
+    let get = request(IMDS, "GET", path, [header("X-aws-ec2-metadata-token", token)], Fixed(0))
+    metadata(exchange(mut state, io, take get, until)?, true)
+}
+
+fn validate(role: Role) -> Result[(), Error] {
+    if !allowed(role.region, b"-", 63)
+        || std.string.starts_with(role.region, "-")
+        || std.string.ends_with(role.region, "-")
+        || string.byte_len(role.arn) > 2048
+        || !allowed(role.session, b"_+=,.@-", 64)
+        || string.byte_len(role.session) < 2 {
+        return Error(InvalidSource)
+    }
+    for c in string.as_bytes(role.region) {
+        if c >= b'A' && c <= b'Z' {
+            return Error(InvalidSource)
+        }
+    }
+    let Some(rest) = std.string.strip_prefix(role.arn, "arn:aws:iam::") else {
+        return Error(InvalidSource)
+    }
+    let Some((account, path)) = string.split_once(rest, ":role/") else {
+        return Error(InvalidSource)
+    }
+    if string.byte_len(account) != 12
+        || !allowed(path, b"/_+=,.@-", 2048)
+        || std.string.ends_with(path, "/") {
+        return Error(InvalidSource)
+    }
+    for c in string.as_bytes(account) {
+        if !int.is_ascii_digit(c) {
+            return Error(InvalidSource)
+        }
+    }
+    Ok(())
+}
+
+fn host_name(role: Role) -> String {
+    let mut name = string.from("sts.")
+    string.push(mut name, role.region)
+    string.push(mut name, ".amazonaws.com")
+    take name
+}
+
+fn endpoint(name: String) -> String {
+    let mut origin = string.from("https://")
+    string.push(mut origin, name)
+    take origin
+}
+
+fn form(role: Role, web: bool) -> Bytes {
+    let mut body = string.from("Action=AssumeRole")
+    if web {
+        string.push(mut body, "WithWebIdentity")
+    }
+    string.push(mut body, "&Version=2011-06-15&RoleArn=")
+    std.uri.encode(mut body, string.as_bytes(role.arn), Unreserved)
+    string.push(mut body, "&RoleSessionName=")
+    std.uri.encode(mut body, string.as_bytes(role.session), Unreserved)
+    if web {
+        string.push(mut body, "&WebIdentityToken=")
+    }
+    string.into_bytes(take body)
+}
+
+fn derive(
+    key: Secret[Bytes],
+    prefix: Bytes,
+    data: Bytes,
+    uses: String,
+) -> Result[Secret[Bytes], SecretError] {
+    secret.derive_hmac_sha256(key, prefix, data, uses)
+}
+
+fn share(key: Secret[Bytes]) -> Secret[Bytes] noalloc {
+    secret.share(key)
+}
+
+fn mac(key: Secret[Bytes], data: Bytes) -> Result[Inline[u8, 32], MacError] noalloc {
+    secret.hmac_sha256(key, data)
+}
+
+fn signing_error(take e: aws_sigv4.Error) -> Error {
+    Signing
+}
+
+fn signed(role: Role, parent: std.cred.Credentials, now: u64) -> Result[Request, Error] {
+    if parent.expires_ns / 1000000 <= now {
+        return Error(Expired)
+    }
+    if !allowed(parent.access_key_id, b"_-", 128)
+        || (parent.session_token != "" && !visible(parent.session_token, 16384)) {
+        return Error(InvalidSource)
+    }
+    let name = host_name(role)
+    let body = form(role, false)
+    let mut date: Bytes = list.with_capacity(16)
+    aws_sigv4.write_date(mut date, now) ?=> signing_error
+    let mut headers: List[
+        std.http_client.Header,
+    ] = [
+        header("content-type", FORM),
+        header("host", name),
+        std.http_client.Header(name: "x-amz-date", value: Public(take date)),
+    ]
+    if parent.session_token != "" {
+        list.push(mut headers, header("x-amz-security-token", parent.session_token))
+    }
+    let ops = aws_sigv4.KeyOps(derive: derive, share: share, hmac: mac)
+    let signer = aws_sigv4.open(
+        now,
+        secret.share(parent.secret),
+        clone(role.region),
+        "sts",
+        take ops,
+    )
+        ?=> signing_error
+    let r = aws_sigv4.Request(
+        method: "POST",
+        uri: "/",
+        query: "",
+        headers: take headers,
+        payload: Sha256(sha256.hash(body)),
+    )
+    let mut auth: Bytes = list.with_capacity(1024)
+    let mut scratch: Bytes = list.with_capacity(1024 + string.byte_len(parent.session_token))
+    aws_sigv4.authorize(
+        aws_sigv4.share_keys(signer),
+        mut auth,
+        mut scratch,
+        now,
+        now,
+        parent.access_key_id,
+        r,
+    )
+        ?=> signing_error
+    let aws_sigv4.Request(method: _, uri: _, query: _, headers: take fields, payload: _) = take r
+    let mut output = take fields
+    // HTTP generates Host from the same authority used for signing.
+    let _ = std.list.remove(mut output, 1)
+    list.push(mut output, std.http_client.Header(name: "authorization", value: Public(take auth)))
+    Ok(request(endpoint(name), "POST", "/", take output, Segments([Plain(take body)])))
+}
+
+fn acquire[T](
+    source: Source[T],
+    mut state: T,
+    io: Transport[T],
+    until: Until,
+) -> Result[std.cred.Credentials, Error] waits {
+    match source {
+        TaskRole(path) => {
+            let Some(id) = std.string.strip_prefix(path, "/v2/credentials/") else {
+                return Error(InvalidSource)
+            }
+            if !allowed(id, b"-_", 128) {
+                return Error(InvalidSource)
+            }
+            let req = request("http://169.254.170.2", "GET", path, [], Fixed(0))
+            metadata(exchange(mut state, io, take req, until)?, false)
+        },
+        ImdsV2 => instance(mut state, io, until),
+        WebIdentity(role, read) => {
+            validate(role)?
+            let token = read(mut state, until)?
+            let name = host_name(role)
+            let req = request(
+                endpoint(name),
+                "POST",
+                "/",
+                [header("content-type", FORM)],
+                Segments([Plain(form(role, true)), Sealed(take token, Form)]),
+            )
+            sts(exchange(mut state, io, take req, until)?, true)
+        },
+        AssumeRole(role, base) => {
+            validate(role)?
+            let parent = base(mut state, until)?
+            let req = signed(role, parent, io.now_ms(mut state))?
+            sts(exchange(mut state, io, take req, until)?, false)
+        },
+    }
+}

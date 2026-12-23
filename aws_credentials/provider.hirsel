@@ -1,0 +1,140 @@
+pub type Error: send + key =
+    InvalidSource
+    | TransportFailure
+    | Cancelled
+    | Status(u16)
+    | TooLarge
+    | Malformed
+    | Expired
+    | Signing
+    | Seal
+    | ClockRollback
+    | Exhausted
+
+pub type Role: send {
+    region: String,
+    arn: String,
+    session: String
+}
+
+pub type Source[
+    T,
+]: send =
+    TaskRole(String)
+    | WebIdentity(Role, fn(mut T, Until) -> Result[Secret[Bytes], Error] waits)
+    | AssumeRole(Role, fn(mut T, Until) -> Result[std.cred.Credentials, Error] waits)
+    | ImdsV2
+
+pub const MAX_RESPONSE: u64 = 65536
+
+pub type Request: send {
+    origin: String,
+    http: std.http_client.Request
+}
+
+pub type Response: send {
+    status: u16,
+    body: Bytes
+}
+
+pub type Transport[T]: send {
+    now_ms: fn(mut T) -> u64,
+    send: fn(mut T, take Request, Until) -> Result[Response, Error] waits
+}
+
+pub opaque type Snapshot: send {
+    value: std.cred.Credentials,
+    number: u64,
+    issued: u64
+}
+
+pub opaque type Provider[T]: send {
+    source: Source[T],
+    lead: u64,
+    current: Option[Snapshot],
+    high: u64,
+    sequence: u64
+}
+
+pub fn open[T](take source: Source[T], lead_ms: u64) -> Provider[T] {
+    Provider(source: take source, lead: lead_ms, current: None, high: 0, sequence: 0)
+}
+
+pub fn generation(s: Snapshot) -> u64 {
+    s.number
+}
+
+pub fn expires_ms(s: Snapshot) -> u64 {
+    s.value.expires_ns / 1000000
+}
+
+pub fn credentials(s: Snapshot, now_ms: u64) -> Result[std.cred.Credentials, Error] {
+    if now_ms < s.issued {
+        return Error(ClockRollback)
+    }
+    if now_ms >= expires_ms(s) {
+        return Error(Expired)
+    }
+    Ok(std.cred.Credentials(
+        access_key_id: clone(s.value.access_key_id),
+        secret: secret.share(s.value.secret),
+        session_token: clone(s.value.session_token),
+        expires_ns: s.value.expires_ns,
+    ))
+}
+
+fn snapshot(s: Snapshot, now: u64) -> Result[Snapshot, Error] {
+    Ok(Snapshot(value: credentials(s, now)?, number: s.number, issued: s.issued))
+}
+
+fn observe[T](mut p: Provider[T], now: u64) -> Result[(), Error] {
+    if now < p.high {
+        return Error(ClockRollback)
+    }
+    p.high = now
+    if let Some(s) = p.current {
+        if now >= expires_ms(s) {
+            p.current = None
+        }
+    }
+    Ok(())
+}
+
+pub fn refresh[T](
+    mut provider: Provider[T],
+    mut state: T,
+    io: Transport[T],
+    until: Until,
+) -> Result[Snapshot, Error] waits {
+    let now = io.now_ms(mut state)
+    observe(mut provider, now)?
+    if let Some(s) = provider.current {
+        if expires_ms(s) - now > provider.lead {
+            return snapshot(s, now)
+        }
+    }
+    let reply = acquire(provider.source, mut state, io, until)
+    let after = io.now_ms(mut state)
+    observe(mut provider, after)?
+    let value = match take reply {
+        Ok(take c) => take c,
+        Error(Cancelled) => return Error(Cancelled),
+        Error(e) => {
+            if let Some(s) = provider.current {
+                return snapshot(s, after)
+            }
+            return Error(e)
+        },
+    }
+    if value.expires_ns / 1000000 <= after {
+        return Error(Expired)
+    }
+    if provider.sequence == 18446744073709551615u64 {
+        return Error(Exhausted)
+    }
+    provider.sequence += 1
+    let fresh = Snapshot(value: take value, number: provider.sequence, issued: after)
+    let result = snapshot(fresh, after)?
+    provider.current = Some(take fresh)
+    Ok(take result)
+}

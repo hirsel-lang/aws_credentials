@@ -1,0 +1,169 @@
+type Fields {
+    id: String,
+    key: String,
+    token: String,
+    expiration: String,
+    code: String
+}
+
+fn visible(s: String, max: u64) -> bool {
+    if s == "" || string.byte_len(s) > max {
+        return false
+    }
+    for c in string.as_bytes(s) {
+        if c < 33 || c > 126 {
+            return false
+        }
+    }
+    true
+}
+
+fn issued(take f: Fields) -> Result[std.cred.Credentials, Error] {
+    if !allowed(f.id, b"_-", 128) || !visible(f.key, 4096) || !visible(f.token, 16384) {
+        return Error(Malformed)
+    }
+    let Ok((time, _)) = std.time.parse_rfc3339(f.expiration) else {
+        return Error(Malformed)
+    }
+    let Some(ms) = (int.try_narrow(std.time.unix_ms(time)) : Option[u64]) else {
+        return Error(Malformed)
+    }
+    if ms > 18446744073709u64 {
+        return Error(Malformed)
+    }
+    let Fields(id: take id, key: take key, token: take token, expiration: _, code: _) = take f
+    let Ok(take secret_key) = secret.seal(string.into_bytes(take key), "kdf") else {
+        return Error(Seal)
+    }
+    Ok(std.cred.Credentials(
+        access_key_id: take id,
+        secret: take secret_key,
+        session_token: take token,
+        expires_ns: ms * 1000000,
+    ))
+}
+
+fn once(mut value: String, s: String, mut cursor: std.json.Cursor) -> Result[(), std.json.Error] {
+    if value != "" {
+        return Error(Syntax(std.json.cursor_offset(cursor)))
+    }
+    std.json.read_string(mut value, s, mut cursor)?
+    if value == "" {
+        return Error(Syntax(std.json.cursor_offset(cursor)))
+    }
+    Ok(())
+}
+
+fn member(
+    name: String,
+    s: String,
+    mut cursor: std.json.Cursor,
+    mut f: Fields,
+) -> Result[(), std.json.Error] {
+    match name {
+        "AccessKeyId" => once(mut f.id, s, mut cursor),
+        "SecretAccessKey" => once(mut f.key, s, mut cursor),
+        "Token" => once(mut f.token, s, mut cursor),
+        "Expiration" => once(mut f.expiration, s, mut cursor),
+        "Code" => once(mut f.code, s, mut cursor),
+        _ => std.json.skip_value(s, mut cursor),
+    }
+}
+
+fn object(s: String, mut cursor: std.json.Cursor) -> Result[Fields, std.json.Error] {
+    std.json.record_of(
+        s,
+        mut cursor,
+        Fields(id: "", key: "", token: "", expiration: "", code: ""),
+        member,
+    )
+}
+
+fn metadata(take body: Bytes, imds: bool) -> Result[std.cred.Credentials, Error] {
+    let Ok(take text) = string.from_utf8(take body) else {
+        return Error(Malformed)
+    }
+    let Ok(take f) = std.json.decode(text, object) else {
+        return Error(Malformed)
+    }
+    if (imds || f.code != "") && f.code != "Success" {
+        return Error(Malformed)
+    }
+    issued(take f)
+}
+
+fn child(nodes: List[xml.Node], parent: u64, name: String, ns: String) -> Result[u64, Error] {
+    let mut next = nodes[parent].first_child
+    let mut found: Option[u64] = None
+    while let Some(i) = next {
+        if let Tag(tag) = nodes[i].content {
+            if tag.name.local == name {
+                if found != None || tag.name.namespace_uri != ns {
+                    return Error(Malformed)
+                }
+                found = Some(i)
+            }
+        }
+        next = nodes[i].next_sibling
+    }
+    let Some(index) = found else {
+        return Error(Malformed)
+    }
+    Ok(index)
+}
+
+fn value(nodes: List[xml.Node], parent: u64, name: String, ns: String) -> Result[String, Error] {
+    let node = child(nodes, parent, name, ns)?
+    let Some(i) = nodes[node].first_child else {
+        return Error(Malformed)
+    }
+    let Characters(text) = nodes[i].content else {
+        return Error(Malformed)
+    }
+    if nodes[i].next_sibling != None {
+        return Error(Malformed)
+    }
+    Ok(clone(text))
+}
+
+fn sts(take body: Bytes, web: bool) -> Result[std.cred.Credentials, Error] {
+    let limits = xml.Limits(
+        max_bytes: MAX_RESPONSE,
+        max_depth: 16,
+        max_attributes: 16,
+        max_name_bytes: 256,
+        max_steps: 524288,
+    )
+    let Ok(take doc) = xml.parse(take body, limits) else {
+        return Error(Malformed)
+    }
+    let nodes = xml.nodes(doc)
+    let root = xml.root(doc)
+    let Tag(tag) = nodes[root].content else {
+        return Error(Malformed)
+    }
+    let ns = tag.name.namespace_uri
+    let response = if web {
+        "AssumeRoleWithWebIdentityResponse"
+    } else {
+        "AssumeRoleResponse"
+    }
+    let result = if web {
+        "AssumeRoleWithWebIdentityResult"
+    } else {
+        "AssumeRoleResult"
+    }
+    if tag.name.local != response
+        || (ns != "" && ns != "https://sts.amazonaws.com/doc/2011-06-15/") {
+        return Error(Malformed)
+    }
+    let payload = child(nodes, root, result, ns)?
+    let c = child(nodes, payload, "Credentials", ns)?
+    issued(Fields(
+        id: value(nodes, c, "AccessKeyId", ns)?,
+        key: value(nodes, c, "SecretAccessKey", ns)?,
+        token: value(nodes, c, "SessionToken", ns)?,
+        expiration: value(nodes, c, "Expiration", ns)?,
+        code: "",
+    ))
+}
