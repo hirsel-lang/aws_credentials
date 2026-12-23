@@ -2,7 +2,8 @@ const START: u64 = 1704067200000
 
 type Service {
     now: u64,
-    calls: u64
+    calls: u64,
+    fail: bool
 }
 
 fn now(mut s: Service) -> u64 {
@@ -24,6 +25,9 @@ fn send(
             && r.http.target == "/v2/credentials/example",
     )
     s.calls += 1
+    if s.fail {
+        return Ok(aws_credentials.Response(status: 503, body: []))
+    }
     let mut body = string.from("{\"AccessKeyId\":\"ASIA")
     number(mut body, s.calls)
     string.push(mut body, "\",\"SecretAccessKey\":\"key")
@@ -36,8 +40,90 @@ fn send(
     Ok(aws_credentials.Response(status: 200, body: string.into_bytes(take body)))
 }
 
-pub fn main(out: Stdout) -> Result[(), Exit] waits {
-    let mut s = Service(now: START, calls: 0)
+fn consume(mut result_text: String, snap: aws_credentials.Snapshot, at: u64) {
+    let c = result.unwrap(aws_credentials.credentials(snap, at))
+    let child = result.unwrap(secret.derive_hmac_sha256(c.secret, b"AWS4", b"20240101", "mac"))
+    let tag = result.unwrap(secret.hmac_sha256(child, b"probe"))
+    number(mut result_text, aws_credentials.generation(snap))
+    string.push_char(mut result_text, ',')
+    string.push(mut result_text, c.access_key_id)
+    string.push_char(mut result_text, ',')
+    string.push(mut result_text, c.session_token)
+    string.push_char(mut result_text, ',')
+    number(mut result_text, c.expires_ns)
+    string.push_char(mut result_text, ',')
+    string.push(mut result_text, std.digest.to_hex(tag))
+    string.push_char(mut result_text, '\n')
+}
+
+fn until(mut s: Service) -> Until {
+    Never
+}
+
+fn read_one(
+    take c: aws_credentials.Client,
+) -> Result[aws_credentials.Snapshot, aws_credentials.Error] waits {
+    aws_credentials.receive(aws_credentials.subscribe(c)?, Never)
+}
+
+// Hold each acquisition until all 64 readers have reached the same generation boundary.
+fn bursts(tasks: Tasks, mut rows: String) waits {
+    let mut s = Service(now: START, calls: 0, fail: false)
+    let io = aws_credentials.Transport(now_ms: now, send: send)
+    let p: aws_credentials.Provider[
+        Service,
+    ] = aws_credentials.open(TaskRole("/v2/credentials/example"), 60000)
+    let (client, service, worker) = result.unwrap(aws_credentials.pool(take p, 64))
+    let mut owner = take service
+    for minute in [0u64, 1u64, 3u64, 3u64] {
+        s.now = START + minute * 60000
+        s.fail = s.calls == 2
+        let mut readers: List[Task[Result[aws_credentials.Snapshot, aws_credentials.Error]]] = []
+        for _ in 0u64 .. 64 {
+            list.push(
+                mut readers,
+                task.spawn(tasks, bytes 262144, aws_credentials.client(client), read_one),
+            )
+        }
+        for _ in 0u64 .. 64 {
+            assert(aws_credentials.dispatch(mut owner, mut s, now, Never))
+        }
+        assert(aws_credentials.load(worker, mut s, io, until))
+        assert(aws_credentials.dispatch(mut owner, mut s, now, Never))
+        let expected = if minute < 3 {
+            1u64
+        } else {
+            3u64
+        }
+        while let Some(take reader) = list.pop(mut readers) {
+            let reply = result.unwrap(task.join(take reader))
+            if s.fail {
+                assert(
+                    match reply {
+                        Error(Status(503)) => true,
+                        _ => false
+                    },
+                )
+                string.push(mut rows, "503\n")
+            } else {
+                let snap = result.unwrap(take reply)
+                assert(aws_credentials.generation(snap) == expected)
+                consume(mut rows, snap, s.now)
+            }
+        }
+        if minute == 1 {
+            let probe = result.unwrap(aws_credentials.subscribe(client))
+            assert(aws_credentials.dispatch(mut owner, mut s, now, Never))
+            let fresh = result.unwrap(aws_credentials.receive(take probe, Never))
+            assert(aws_credentials.generation(fresh) == 2)
+            consume(mut rows, fresh, s.now)
+        }
+    }
+    assert(s.calls == 4)
+}
+
+pub fn main(tasks: Tasks, out: Stdout) -> Result[(), Exit] waits {
+    let mut s = Service(now: START, calls: 0, fail: false)
     let io = aws_credentials.Transport(now_ms: now, send: send)
     let mut p: aws_credentials.Provider[
         Service,
@@ -47,22 +133,14 @@ pub fn main(out: Stdout) -> Result[(), Exit] waits {
         s.now = START + (i / 64) * 60000
         let snap = result.unwrap(aws_credentials.refresh(mut p, mut s, io, Never))
         assert(aws_credentials.generation(snap) == i / 64 + 1)
-        let c = result.unwrap(aws_credentials.credentials(snap, s.now))
-        let child = result.unwrap(secret.derive_hmac_sha256(c.secret, b"AWS4", b"20240101", "mac"))
-        let tag = result.unwrap(secret.hmac_sha256(child, b"probe"))
-        number(mut result_text, aws_credentials.generation(snap))
-        string.push_char(mut result_text, ',')
-        string.push(mut result_text, c.access_key_id)
-        string.push_char(mut result_text, ',')
-        string.push(mut result_text, c.session_token)
-        string.push_char(mut result_text, ',')
-        number(mut result_text, c.expires_ns)
-        string.push_char(mut result_text, ',')
-        string.push(mut result_text, std.digest.to_hex(tag))
-        string.push_char(mut result_text, '\n')
+        consume(mut result_text, snap, s.now)
     }
     assert(s.calls == 4)
     stdout.write(out, std.digest.sha256_hex(string.as_bytes(result_text))) ?=> |_| Exit(status: 2u8)
+    let mut shared_rows = string.with_capacity(32768)
+    bursts(tasks, mut shared_rows)
+    stdout.write(out, "\n") ?=> |_| Exit(status: 2u8)
+    stdout.write(out, std.digest.sha256_hex(string.as_bytes(shared_rows))) ?=> |_| Exit(status: 2u8)
     stdout.write(out, "\n") ?=> |_| Exit(status: 2u8)
     Ok(())
 }

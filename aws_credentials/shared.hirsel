@@ -1,0 +1,148 @@
+// The loader alone holds the source. Only its private channel can complete a fetch.
+type Event: send =
+    Read(Sender[Result[Snapshot, Error]])
+    | Complete(Result[std.cred.Credentials, Error])
+    | Stop
+
+pub opaque type Client: send {
+    inbox: Sender[Event]
+}
+
+pub opaque type Ticket: send {
+    answer: Receiver[Result[Snapshot, Error]]
+}
+
+pub opaque type Owner: send {
+    cache: Cache,
+    inbox: Receiver[Event],
+    trigger: Sender[()],
+    active: bool,
+    capacity: u64,
+    waiting: List[Sender[Result[Snapshot, Error]]]
+}
+
+pub opaque type Loader[T]: send {
+    source: Source[T],
+    trigger: Receiver[()],
+    inbox: Sender[Event]
+}
+
+pub fn pool[T](
+    take provider: Provider[T],
+    capacity: u64,
+) -> Result[(Client, Owner, Loader[T]), Error] {
+    if capacity == 0 {
+        return Error(Exhausted)
+    }
+    let (tx, rx): (Sender[Event], Receiver[Event]) = channel.new(capacity)
+    let (go, jobs): (Sender[()], Receiver[()]) = channel.new(1)
+    let Provider(source: take source, cache: take cache) = take provider
+    let loader = Loader(source: take source, trigger: take jobs, inbox: channel.sender(tx))
+    let owner = Owner(
+        cache: take cache,
+        inbox: take rx,
+        trigger: take go,
+        active: false,
+        capacity: capacity,
+        waiting: [],
+    )
+    Ok((Client(inbox: take tx), take owner, take loader))
+}
+
+pub fn client(c: Client) -> Client {
+    Client(inbox: channel.sender(c.inbox))
+}
+
+pub fn subscribe(c: Client) -> Result[Ticket, Error] {
+    let (
+        tx,
+        rx,
+    ): (Sender[Result[Snapshot, Error]], Receiver[Result[Snapshot, Error]]) = channel.new(1)
+    match channel.try_send(c.inbox, Read(take tx)) {
+        Ok(_) => Ok(Ticket(answer: take rx)),
+        Error(Full(_)) => Error(Exhausted),
+        Error(Closed(_)) => Error(Cancelled),
+    }
+}
+
+pub fn receive(take ticket: Ticket, until: Until) -> Result[Snapshot, Error] waits {
+    match channel.receive_until(ticket.answer, until) {
+        Ok(take reply) => take reply,
+        Error(_) => Error(Cancelled),
+    }
+}
+
+pub fn stop(c: Client) -> Result[(), Error] waits {
+    channel.send(c.inbox, Stop) ?=> |_| Cancelled
+    Ok(())
+}
+
+// Run on a separate task. An individual reader's deadline never enters this task.
+pub fn load[T](
+    loader: Loader[T],
+    mut state: T,
+    io: Transport[T],
+    deadline: fn(mut T) -> Until,
+) -> bool waits {
+    let Ok(_) = channel.receive(loader.trigger) else {
+        return false
+    }
+    let until = deadline(mut state)
+    let reply = acquire(loader.source, mut state, io, until)
+    let Ok(_) = channel.send(loader.inbox, Complete(take reply)) else {
+        return false
+    }
+    true
+}
+
+fn answer(tx: Sender[Result[Snapshot, Error]], take reply: Result[Snapshot, Error]) {
+    // One slot, one writer. A closed receiver withdrew only this subscription.
+    let _ = channel.try_send(tx, take reply)
+}
+
+fn read_one(mut owner: Owner, take tx: Sender[Result[Snapshot, Error]], now: u64) {
+    if let Error(e) = observe(mut owner.cache, now) {
+        answer(tx, Error(e))
+        return
+    }
+    if !owner.active && due(owner.cache, now) {
+        if let Error(_) = channel.try_send(owner.trigger, ()) {
+            answer(tx, publish(mut owner.cache, Error(TransportFailure), now))
+            return
+        }
+        owner.active = true
+    }
+    if let Some(s) = owner.cache.current {
+        answer(tx, snapshot(s, now))
+    } else if list.len(owner.waiting) == owner.capacity {
+        answer(tx, Error(Exhausted))
+    } else {
+        list.push(mut owner.waiting, take tx)
+    }
+}
+
+fn complete(mut owner: Owner, take reply: Result[std.cred.Credentials, Error], now: u64) {
+    owner.active = false
+    let result = publish(mut owner.cache, take reply, now)
+    while let Some(take tx) = list.pop(mut owner.waiting) {
+        match result {
+            Ok(s) => answer(tx, snapshot(s, now)),
+            Error(e) => answer(tx, Error(e)),
+        }
+    }
+}
+
+// Read the authoritative clock after dequeue, including at publication.
+pub fn dispatch[C](
+    mut owner: Owner,
+    mut state: C,
+    now_ms: fn(mut C) -> u64,
+    until: Until,
+) -> bool waits {
+    match channel.receive_until(owner.inbox, until) {
+        Ok(Read(take tx)) => read_one(mut owner, take tx, now_ms(mut state)),
+        Ok(Complete(take reply)) => complete(mut owner, take reply, now_ms(mut state)),
+        Ok(Stop) | Error(_) => return false,
+    }
+    true
+}

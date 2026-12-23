@@ -50,6 +50,10 @@ pub opaque type Snapshot: send {
 
 pub opaque type Provider[T]: send {
     source: Source[T],
+    cache: Cache
+}
+
+type Cache: send {
     lead: u64,
     current: Option[Snapshot],
     high: u64,
@@ -57,7 +61,7 @@ pub opaque type Provider[T]: send {
 }
 
 pub fn open[T](take source: Source[T], lead_ms: u64) -> Provider[T] {
-    Provider(source: take source, lead: lead_ms, current: None, high: 0, sequence: 0)
+    Provider(source: take source, cache: Cache(lead: lead_ms, current: None, high: 0, sequence: 0))
 }
 
 pub fn generation(s: Snapshot) -> u64 {
@@ -87,7 +91,7 @@ fn snapshot(s: Snapshot, now: u64) -> Result[Snapshot, Error] {
     Ok(Snapshot(value: credentials(s, now)?, number: s.number, issued: s.issued))
 }
 
-fn observe[T](mut p: Provider[T], now: u64) -> Result[(), Error] {
+fn observe(mut p: Cache, now: u64) -> Result[(), Error] {
     if now < p.high {
         return Error(ClockRollback)
     }
@@ -107,14 +111,34 @@ pub fn refresh[T](
     until: Until,
 ) -> Result[Snapshot, Error] waits {
     let now = io.now_ms(mut state)
-    observe(mut provider, now)?
-    if let Some(s) = provider.current {
-        if expires_ms(s) - now > provider.lead {
-            return snapshot(s, now)
-        }
+    observe(mut provider.cache, now)?
+    if !due(provider.cache, now) {
+        return cached(provider.cache, now)
     }
     let reply = acquire(provider.source, mut state, io, until)
     let after = io.now_ms(mut state)
+    publish(mut provider.cache, take reply, after)
+}
+
+fn due(cache: Cache, now: u64) -> bool {
+    if let Some(s) = cache.current {
+        return expires_ms(s) - now <= cache.lead
+    }
+    true
+}
+
+fn cached(cache: Cache, now: u64) -> Result[Snapshot, Error] {
+    if let Some(s) = cache.current {
+        return snapshot(s, now)
+    }
+    Error(Expired)
+}
+
+fn publish(
+    mut provider: Cache,
+    take reply: Result[std.cred.Credentials, Error],
+    after: u64,
+) -> Result[Snapshot, Error] {
     observe(mut provider, after)?
     let value = match take reply {
         Ok(take c) => take c,

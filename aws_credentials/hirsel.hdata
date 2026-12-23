@@ -7,6 +7,7 @@ pkg_v1.Package(
     charge: ChargeV1,
     sources: [
         ("provider.hirsel", "aws_credentials"),
+        ("shared.hirsel", "aws_credentials"),
         ("requests.hirsel", "aws_credentials"),
         ("responses.hirsel", "aws_credentials"),
     ],
@@ -44,9 +45,9 @@ pkg_v1.Package(
         ),
     ],
     tests: Some(Tests(
-        sources: [("tests/sources.hirsel", "laws")],
+        sources: [("tests/sources.hirsel", "laws"), ("tests/refresh.hirsel", "laws")],
         root_limit: Some(67108864),
-        grants: [],
+        grants: [Tasks],
         runs: [],
     )),
 )

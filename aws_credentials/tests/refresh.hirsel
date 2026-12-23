@@ -1,0 +1,346 @@
+// Adapted refresh scenarios from Botocore. See PORTS.md for case mapping and credit.
+const NEXT: String =
+    "{\"AccessKeyId\":\"ASIANEXT\",\"SecretAccessKey\":\"nextKey\",\"Token\":\"nextToken\",\"Expiration\":\"2024-01-01T02:00:00Z\"}"
+
+fn check_set(s: aws_credentials.Snapshot, at: u64, n: u64) {
+    assert(aws_credentials.generation(s) == n)
+    let c = result.unwrap(aws_credentials.credentials(s, at))
+    let child = result.unwrap(secret.derive_hmac_sha256(c.secret, b"AWS4", b"20240101", "mac"))
+    let tag = std.digest.to_hex(result.unwrap(secret.hmac_sha256(child, b"probe")))
+    if n == 1 {
+        assert(c.access_key_id == "ASIAEXAMPLE" && c.session_token == "issuedToken")
+        assert(c.expires_ns == END * 1000000)
+        assert(tag == "1c9190ba7356bff3feb6a3304f5952b9bb9199c0814b5a8fc2514cde497407c8")
+    } else {
+        assert(c.access_key_id == "ASIANEXT" && c.session_token == "nextToken")
+        assert(c.expires_ns == (END + 3600000) * 1000000)
+        assert(tag == "b6fa606302990a98babc1b251d7e36c07a304b71b0548bcee44cbf12c3ec80fc")
+    }
+}
+
+type Gate: send {
+    started: Sender[u64],
+    release: Receiver[String],
+    calls: u64
+}
+
+fn gate_deadline(mut g: Gate) -> Until {
+    Never
+}
+
+fn gate_now(mut g: Gate) -> u64 {
+    START
+}
+
+fn paused(
+    mut g: Gate,
+    take r: aws_credentials.Request,
+    until: Until,
+) -> Result[aws_credentials.Response, aws_credentials.Error] waits {
+    assert(r.http.target == PATH)
+    g.calls += 1
+    channel.send(g.started, g.calls) ?=> |_| Cancelled
+    let body = channel.receive(g.release) ?=> |_| Cancelled
+    if body == "" {
+        return Error(TransportFailure)
+    }
+    Ok(aws_credentials.Response(status: 200, body: string.into_bytes(take body)))
+}
+
+fn loader_loop(take loader: aws_credentials.Loader[Gate], take gate: Gate) -> u64 waits {
+    let mut g = take gate
+    let io = aws_credentials.Transport(now_ms: gate_now, send: paused)
+    while aws_credentials.load(loader, mut g, io, gate_deadline) {}
+    g.calls
+}
+
+fn dispatch_at(mut owner: aws_credentials.Owner, at: u64) waits {
+    let mut s = script([])
+    s.now = at
+    assert(aws_credentials.dispatch(mut owner, mut s, now, Never))
+}
+
+fn read_at(
+    c: aws_credentials.Client,
+    mut owner: aws_credentials.Owner,
+    at: u64,
+) -> aws_credentials.Ticket waits {
+    let t = result.unwrap(aws_credentials.subscribe(c))
+    dispatch_at(mut owner, at)
+    take t
+}
+
+fn expect(take t: aws_credentials.Ticket, at: u64, n: u64) waits {
+    check_set(result.unwrap(aws_credentials.receive(take t, Never)), at, n)
+}
+
+fn park(take t: aws_credentials.Ticket, take entered: Sender[()]) waits {
+    result.unwrap(channel.send(entered, ()))
+    let _ = aws_credentials.receive(take t, Never)
+}
+
+@test
+fn shared_refresh(tasks: Tasks) -> Result[(), ()] waits {
+    let p: aws_credentials.Provider[Gate] = aws_credentials.open(TaskRole(clone(PATH)), 60000)
+    let (c, service, worker) = result.unwrap(aws_credentials.pool(take p, 64))
+    let mut owner = take service
+    let (started, calls): (Sender[u64], Receiver[u64]) = channel.new(1)
+    let (release, replies): (Sender[String], Receiver[String]) = channel.new(1)
+    let gate = Gate(started: take started, release: take replies, calls: 0)
+    let job = task.spawn(tasks, bytes 8388608, take worker, take gate, loader_loop)
+    let first = read_at(c, mut owner, START)
+    assert(result.unwrap(channel.receive(calls)) == 1)
+    let (entered, waiting): (Sender[()], Receiver[()]) = channel.new(1)
+    let mut leaving = task.spawn(tasks, bytes 262144, take first, take entered, park)
+    result.unwrap(channel.receive(waiting))
+    let mut pending: List[aws_credentials.Ticket] = []
+    for _ in 0u64 .. 32 {
+        list.push(mut pending, read_at(aws_credentials.client(c), mut owner, START))
+    }
+    task.cancel(mut leaving)
+    let Error(Cancelled(_)) = task.join(take leaving) else {
+        return Error(())
+    }
+    result.unwrap(channel.send(release, clone(JSON)))
+    dispatch_at(mut owner, START)
+    while let Some(take ticket) = list.pop(mut pending) {
+        expect(take ticket, START, 1)
+    }
+    let old = read_at(c, mut owner, END - 60000)
+    assert(result.unwrap(channel.receive(calls)) == 2)
+    expect(take old, END - 60000, 1)
+    for _ in 0u64 .. 16 {
+        expect(read_at(c, mut owner, END - 1), END - 1, 1)
+    }
+    let blocked = read_at(c, mut owner, END)
+    let second = read_at(c, mut owner, END + 1)
+    result.unwrap(channel.send(release, clone(NEXT)))
+    dispatch_at(mut owner, END + 1)
+    expect(take blocked, END + 1, 2)
+    expect(take second, END + 1, 2)
+    expect(read_at(c, mut owner, END + 2), END + 2, 2)
+    let _ = take owner
+    assert(result.unwrap(task.join(take job)) == 2)
+    Ok(())
+}
+
+fn untimed(mut s: Script) -> Until {
+    Never
+}
+
+fn finish_one(
+    worker: aws_credentials.Loader[Script],
+    mut s: Script,
+    mut owner: aws_credentials.Owner,
+    at: u64,
+) waits {
+    assert(aws_credentials.load(worker, mut s, io(), untimed))
+    dispatch_at(mut owner, at)
+}
+
+@test
+fn failed_refresh() -> Result[(), ()] waits {
+    let mut s = script([clone(JSON), "unavailable", "unavailable", clone(JSON), clone(NEXT)])
+    let mut p: aws_credentials.Provider[Script] = aws_credentials.open(TaskRole(clone(PATH)), 60000)
+    consume(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)))
+    let (c, service, worker) = result.unwrap(aws_credentials.pool(take p, 2))
+    let mut owner = take service
+    s.status = 503
+    expect(read_at(c, mut owner, END - 5), END - 5, 1)
+    finish_one(worker, mut s, mut owner, END - 4)
+    expect(read_at(c, mut owner, END - 3), END - 3, 1)
+    let a = read_at(c, mut owner, END)
+    let b = read_at(c, mut owner, END)
+    let excess = read_at(c, mut owner, END)
+    let Error(Exhausted) = aws_credentials.receive(take excess, Never) else {
+        return Error(())
+    }
+    finish_one(worker, mut s, mut owner, END)
+    let Error(Status(503)) = aws_credentials.receive(take a, Never) else {
+        return Error(())
+    }
+    let Error(Status(503)) = aws_credentials.receive(take b, Never) else {
+        return Error(())
+    }
+    let rollback = read_at(c, mut owner, END - 1)
+    let Error(ClockRollback) = aws_credentials.receive(take rollback, Never) else {
+        return Error(())
+    }
+    s.status = 200
+    let stale = read_at(c, mut owner, END)
+    finish_one(worker, mut s, mut owner, END + 1)
+    let Error(Expired) = aws_credentials.receive(take stale, Never) else {
+        return Error(())
+    }
+    let retry = read_at(c, mut owner, END + 2)
+    finish_one(worker, mut s, mut owner, END + 3)
+    expect(take retry, END + 3, 2)
+    assert(s.calls == 5)
+    result.unwrap(aws_credentials.stop(c))
+    assert(!aws_credentials.dispatch(mut owner, mut s, now, Never))
+    Ok(())
+}
+
+@test
+fn advisory_window() -> Result[(), ()] waits {
+    let mut s = script([clone(JSON), "failure", clone(NEXT)])
+    let mut p: aws_credentials.Provider[
+        Script,
+    ] = aws_credentials.open(TaskRole(clone(PATH)), 900000)
+    assert(s.calls == 0)
+    s.now = END - 903000
+    let original = result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never))
+    for _ in 0u64 .. 5 {
+        check_set(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)), s.now, 1)
+    }
+    assert(s.calls == 1)
+    s.now += 6000
+    s.status = 503
+    check_set(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)), s.now, 1)
+    assert(s.calls == 2)
+    s.status = 200
+    check_set(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)), s.now, 2)
+    check_set(original, s.now, 1)
+    assert(s.calls == 3)
+    Ok(())
+}
+
+@test
+fn malformed_refresh() -> Result[(), ()] waits {
+    let mut s = script([clone(JSON), "{}", "null", "{\"AccessKeyId\":\"ASIA\"}", clone(NEXT)])
+    let mut p: aws_credentials.Provider[Script] = aws_credentials.open(TaskRole(clone(PATH)), 0)
+    consume(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)))
+    s.now = END
+    for _ in 0u64 .. 3 {
+        let Error(Malformed) = aws_credentials.refresh(mut p, mut s, io(), Never) else {
+            return Error(())
+        }
+    }
+    check_set(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)), END, 2)
+    Ok(())
+}
+
+fn next_sts(web: bool, expiration: String) -> String {
+    let source = reply(web)
+    let Some((a, b)) = string.split_once(source, "2024-01-01T01:00:00Z") else {
+        return ""
+    }
+    let mut out = clone(a)
+    string.push(mut out, expiration)
+    string.push(mut out, b)
+    take out
+}
+
+fn read_file(mut s: Script, until: Until) -> Result[Secret[Bytes], aws_credentials.Error] waits {
+    s.reads += 1
+    if s.reads == 2 {
+        return Error(InvalidSource)
+    }
+    let content = if s.reads == 1 {
+        "fake/a+b"
+    } else {
+        "replacement"
+    }
+    Ok(result
+        .unwrap(secret.seal(
+        string.into_bytes(take content),
+        "tls_send(sts.us-east-1.amazonaws.com)",
+    )))
+}
+
+@test
+fn rotate_web_identity() -> Result[(), ()] waits {
+    let mut s = script([reply(true), next_sts(true, "2024-01-01T03:00:00Z")])
+    let mut p: aws_credentials.Provider[
+        Script,
+    ] = aws_credentials.open(WebIdentity(role(), read_file), 0)
+    consume(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)))
+    s.now = END
+    let Error(InvalidSource) = aws_credentials.refresh(mut p, mut s, io(), Never) else {
+        return Error(())
+    }
+    assert(s.reads == 2 && s.calls == 1)
+    let fresh = result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never))
+    assert(s.reads == 3 && s.calls == 2)
+    assert(
+        aws_credentials.generation(fresh) == 2
+            && aws_credentials.expires_ms(fresh) == END + 7200000,
+    )
+    let Segments(parts) = s.sent[1].http.body else {
+        return Error(())
+    }
+    let Sealed(_, Form) = parts[1] else {
+        return Error(())
+    }
+    Ok(())
+}
+
+@test
+fn rotate_instance_role() -> Result[(), ()] waits {
+    let mut next = string.from("{\"Code\":\"Success\",")
+    string.push(mut next, string.slice(NEXT, 1, string.byte_len(NEXT)))
+    let mut s = script(["oldToken", "role-1", clone(JSON), "newToken", "role-2", take next])
+    let mut p: aws_credentials.Provider[Script] = aws_credentials.open(ImdsV2, 0)
+    consume(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)))
+    s.now = END
+    check_set(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)), END, 2)
+    assert(s.calls == 6)
+    assert(s.sent[3].http.method == "PUT")
+    assert(s.sent[5].http.target == "/latest/meta-data/iam/security-credentials/role-2")
+    for i in 4u64 .. 6 {
+        assert(field(s.sent[i], "X-aws-ec2-metadata-token", "newToken"))
+    }
+    Ok(())
+}
+
+@test
+fn role_midnight() -> Result[(), ()] waits {
+    let mut s = script([
+        next_sts(false, "2024-01-02T00:01:00Z"),
+        next_sts(false, "2024-01-02T02:00:00Z"),
+    ])
+    let mut p: aws_credentials.Provider[
+        Script,
+    ] = aws_credentials.open(AssumeRole(role(), parent), 30000)
+    s.now = START + 86399000
+    let old = result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never))
+    s.now += 1000
+    assert(
+        aws_credentials
+            .generation(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)))
+            == 1,
+    )
+    assert(s.reads == 1 && s.calls == 1)
+    s.now += 30000
+    let new = result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never))
+    assert(aws_credentials.generation(new) == 2 && s.reads == 2 && s.calls == 2)
+    assert(field(s.sent[0], "x-amz-date", "20240101T235959Z"))
+    assert(field(s.sent[1], "x-amz-date", "20240102T000030Z"))
+    let Ok(_) = aws_credentials.credentials(old, s.now) else {
+        return Error(())
+    }
+    Ok(())
+}
+
+@test
+fn lead_boundaries() -> Result[(), ()] waits {
+    for remaining in [2000u64, 4000u64, 903000u64] {
+        let mut s = script([clone(JSON), clone(NEXT)])
+        s.now = END - remaining
+        let lead = if remaining == 903000 {
+            900000u64
+        } else {
+            remaining + 1000
+        }
+        let mut p: aws_credentials.Provider[
+            Script,
+        ] = aws_credentials.open(TaskRole(clone(PATH)), lead)
+        check_set(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)), s.now, 1)
+        if remaining == 903000 {
+            s.now += 6000
+        }
+        check_set(result.unwrap(aws_credentials.refresh(mut p, mut s, io(), Never)), s.now, 2)
+        assert(s.calls == 2)
+    }
+    Ok(())
+}
