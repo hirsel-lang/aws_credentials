@@ -24,4 +24,4 @@ The four classes below supply 24 scenarios, counting the two mandatory concurren
 | | mandatory_refresh_concurrent_callers_wait_for_single_refresh [expired] | shared_refresh |
 | | mandatory_refresh_concurrent_callers_wait_for_single_refresh [mandatory] | Excluded. Still valid. |
 
-Provider discovery, SDK profiles, backoff and expiration extensions are outside this selection. The pinned [signing package](https://github.com/hirsel-lang/aws_sigv4/blob/427c7582460506d63bef034f1f01390d16ca527b/NOTICES.md) owns the AWS4 signing vectors. Run its laws separately.
+Provider discovery, SDK profiles, backoff and expiration extensions are outside this selection. The pinned [signing package](https://github.com/hirsel-lang/aws_sigv4/blob/8a58401647efe6968e26ae4fb0e255d95a379d7c/NOTICES.md) owns the AWS4 signing vectors. Run its laws separately.
