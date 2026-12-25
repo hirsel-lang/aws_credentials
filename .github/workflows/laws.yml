@@ -1,0 +1,49 @@
+name: Package laws
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    - cron: '19 1 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: laws-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  laws:
+    uses: hirsel-lang/.github/.github/workflows/package-laws.yml@2539bbe784d09a2adb3938eebacefaf711d8a0f7
+    with:
+      seed: bootstrap-58019dfa
+      seed-sha256: 57c1cc629cdcaf8cb7afcf2c9d92f0f6905f33e3d1feff682e928c16ae15750b
+      paths: |-
+        aws_credentials
+        bench
+      tests: |-
+        aws_credentials --grant Tasks
+      required: |-
+        hirsel.ai/aws_credentials@1/laws/advisory_window
+        hirsel.ai/aws_credentials@1/laws/assume_role
+        hirsel.ai/aws_credentials@1/laws/expiry_boundaries
+        hirsel.ai/aws_credentials@1/laws/failed_refresh
+        hirsel.ai/aws_credentials@1/laws/fixed_destinations
+        hirsel.ai/aws_credentials@1/laws/imds_v2
+        hirsel.ai/aws_credentials@1/laws/lead_boundaries
+        hirsel.ai/aws_credentials@1/laws/malformed_refresh
+        hirsel.ai/aws_credentials@1/laws/metadata_shapes
+        hirsel.ai/aws_credentials@1/laws/no_tokenless_fallback
+        hirsel.ai/aws_credentials@1/laws/response_limit
+        hirsel.ai/aws_credentials@1/laws/role_midnight
+        hirsel.ai/aws_credentials@1/laws/rotate_instance_role
+        hirsel.ai/aws_credentials@1/laws/rotate_web_identity
+        hirsel.ai/aws_credentials@1/laws/shared_refresh
+        hirsel.ai/aws_credentials@1/laws/sts_envelope
+        hirsel.ai/aws_credentials@1/laws/task_role
+        hirsel.ai/aws_credentials@1/laws/web_identity
+      floors: '{"aws_credentials --grant Tasks":18}'
